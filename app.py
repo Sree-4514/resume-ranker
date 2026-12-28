@@ -477,6 +477,11 @@ def _build_export_dataframe(
                 "AI Estimate (Does Not Affect Score)": ai.get("label", ""),
                 "AI Confidence (Estimate Only)": ai.get("confidence", ""),
                 "AI Estimate Reasons": " | ".join(ai.get("reasons", [])),
+                "Must-have Evidenced": ", ".join((r.get("must_have_audit") or {}).get("evidenced", [])),
+                "Must-have Listed Only (Half Credit)": ", ".join((r.get("must_have_audit") or {}).get("listed_only", [])),
+                "Must-have Missing": ", ".join((r.get("must_have_audit") or {}).get("missing", [])),
+                "Total Capped at 40": bool(r.get("total_cap_applied", False)),
+                "Temperature Used": r.get("temperature_used"),
                 "Overall Summary": r["overall_summary"],
                 "Bias Check Note": r["bias_check_note"],
                 "Extraction Method": r["method"],
@@ -558,6 +563,10 @@ def _build_ats_json_payload(
                     "redaction_counts": r.get("redaction_counts", {}),
                     "bias_check_note": r.get("bias_check_note", ""),
                 },
+                "must_have_audit": r.get("must_have_audit"),
+                "total_cap_applied": bool(r.get("total_cap_applied", False)),
+                "raw_total_before_cap": r.get("raw_total_before_cap"),
+                "temperature_used": r.get("temperature_used"),
                 "extraction_meta": {
                     "method": r.get("method", ""),
                     "page_count": r.get("page_count", 1),
@@ -1435,6 +1444,25 @@ if ranked_results:
                         key=f"notes_{cid}",
                     )
                     interview_notes_map[cid] = note_val
+
+            if r.get("total_cap_applied"):
+                st.warning(t(lang, "mh_cap_notice", raw=r.get("raw_total_before_cap", r["total_score"])))
+
+            audit = r.get("must_have_audit")
+            if audit:
+                with st.container(border=True):
+                    st.markdown(f"**{t(lang, 'must_have_audit_heading')}**")
+                    mh_c1, mh_c2, mh_c3 = st.columns(3)
+                    with mh_c1:
+                        st.caption(t(lang, "mh_evidenced"))
+                        _render_badges(audit.get("evidenced", []), "green", t(lang, "mh_none"))
+                    with mh_c2:
+                        st.caption(t(lang, "mh_listed_only"))
+                        _render_badges(audit.get("listed_only", []), "orange", t(lang, "mh_none"))
+                    with mh_c3:
+                        st.caption(t(lang, "mh_missing"))
+                        _render_badges(audit.get("missing", []), "red", t(lang, "mh_none"))
+                    st.caption(t(lang, "mh_skills_cap_note", cap=audit.get("skills_cap", 35)))
 
             # Score cards & progress bars (2 columns)
             st.markdown(f"#### :material/speed: {t(lang, 'breakdown_heading')}")

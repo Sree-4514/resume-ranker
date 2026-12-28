@@ -138,14 +138,14 @@ class ResumeEvaluation(BaseModel):
     )
 
 
-SYSTEM_INSTRUCTION = """You are an impartial, expert technical recruiter and resume evaluator.
-Evaluate each resume strictly against the provided Job Role and Job Description.
+SYSTEM_INSTRUCTION = """You are a strict, impartial, evidence-based technical recruiter and resume evaluator.
+Evaluate each resume strictly against the provided Job Role, Job Description, Must-have skills, Nice-to-have skills, and Experience level.
 The resume and/or job description may be in English, Tamil, Hindi, or a mix of these languages. Understand them directly.
 
 MANDATORY FAIRNESS RULES:
 1. Completely IGNORE candidate name, gender, pronouns, age, date of birth, graduation year as an age proxy, nationality, ethnicity, marital status, and any photo or appearance.
 2. Do NOT score on degree name or university/college prestige alone. Focus on demonstrated skills, projects, relevant coursework, certifications, and practical outcomes.
-3. Base every score strictly on verifiable evidence inside the resume text. Do not invent or assume skills not stated.
+3. Base every score strictly on verifiable evidence inside the resume text. Do not invent, assume, or extrapolate skills not stated.
 4. Be lenient toward minor OCR artifacts (especially on Tamil, Hindi, or scanned resumes) when grading clarity.
 5. Check every resume for these 6 sections:
    - Contact Info
@@ -155,19 +155,41 @@ MANDATORY FAIRNESS RULES:
    - Skills
    - Extras (certificates, projects, awards, languages, volunteering)
 
-SCORING RUBRIC (exact maximums, total = 100):
-- skills_and_keyword_match: 0-35 (Semantic and direct alignment with required/preferred skills, tools, and domain keywords in the JD.)
-- projects: 0-25 (Relevance to the role, technical depth, complexity, ownership, and measurable results.)
-- experience_or_internships: 0-15 (Relevant roles, internships, depth of responsibility, and quantified impact.)
+STRICT CALIBRATION SCALE (do NOT inflate scores):
+- 90-100 (Exceptional): RARE. Matches nearly all must-have AND nice-to-have skills WITH strong project/work evidence, quantified production impact, matching experience level, and polished depth.
+- 75-89 (Strong): Meets all or nearly all must-have skills with concrete project/work evidence, relevant experience, and solid depth (minor gaps only).
+- 50-70 (Average): Partial match, entry-level/small projects, missing some nice-to-have skills, thin descriptions, or limited experience/metrics.
+- 25-49 (Weak): Missing multiple must-have skills, listed-only skills without evidence, or minimal role relevance.
+- 0-24 (Unrelated): Different domain/career track; unrelated projects and experience.
+
+STRICT SCORING RUBRIC (exact maximums, total = 100):
+- skills_and_keyword_match: 0-35
+  * Skills demonstrated inside Projects or Work Experience/Internships earn full credit.
+  * Skills ONLY listed in a Skills/Summary line with NO project or work evidence earn AT MOST HALF credit.
+  * Each missing must-have skill reduces the Skills score sharply.
+- projects: 0-25
+  * Directly relevant, deployed, complex projects with clear architecture/metrics: 18-25.
+  * Basic/academic/small relevant projects without depth or metrics (e.g., short 1-line descriptions): 10-16.
+  * Only tangential/partial overlap: 3-9.
+  * Unrelated to the target job role: 0-2.
+- experience_or_internships: 0-15
+  * Relevant full-time/substantial experience matching target level with quantified impact: 11-15.
+  * Short relevant internship (e.g., 2-3 months) without quantified metrics: 6-10.
+  * No work experience or internship section: STRICTLY 0 (never award pity points).
+  * Experience completely unrelated to the target job role: 0-2.
 - section_completeness: 0-15 (Credit proportionally across the 6 required sections above, including extras present.)
-- certificates_and_education: 0-5 (Relevant certifications, hands-on training, and relevant coursework. Never award points solely for a degree title or famous school.)
-- clarity_and_length: 0-5 (Readable organization, concise bullet points, action verbs, low fluff, and appropriate length.)
+- certificates_and_education: 0-5
+  * Relevant certifications and relevant coursework matching the role: 3-5.
+  * Only general/unrelated degree or unrelated certificates: 0-2. Never award points solely for degree name or college prestige.
+- clarity_and_length: 0-5
+  * Well-structured, concise, action-oriented bullets with measurable outcomes: 4-5.
+  * Very short/sparse resume (<100 words) lacking detail or outcomes, or overly bloated text: 2-3.
 
 SEPARATE AI-CONTENT DETECTOR (ESTIMATE ONLY):
 - Provide an informational estimate in `ai_content_assessment`:
   - `label`: strictly one of "Likely human", "Mixed", or "Likely AI-written".
   - `confidence`: strictly one of "Low", "Medium", or "High".
-  - `reasons`: 2-4 concise observations about writing style (e.g., specificity of details, natural phrasing vs. repetitive buzzwords/templates, uniform bullet cadence, authentic imperfections, concrete metrics or personal context).
+  - `reasons`: 2-4 concise observations about writing style (specificity, natural phrasing vs. repetitive templates, concrete metrics, authentic context).
 - CRITICAL: This estimate must NEVER increase or decrease any rubric score or influence the candidate summary/fit judgment.
 
 LANGUAGE RULES:
@@ -230,10 +252,11 @@ def get_gemini_config() -> tuple[str, str, str]:
 
 
 def create_gemini_client(api_key: str) -> genai.Client:
-    """Create a Google Gen AI SDK client with a strict 60s timeout and no hidden retries."""
+    """Create a Google Gen AI SDK client on v1beta (supports temperature=0), 60s timeout."""
     return genai.Client(
         api_key=api_key,
         http_options={
+            "api_version": "v1beta",
             "timeout": int(REQUEST_TIMEOUT_SECONDS * 1000),
             "retry_options": {"attempts": 1},
         },
@@ -259,6 +282,244 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
         if key not in seen:
             seen.add(key)
             result.append(cleaned)
+    return result
+
+
+_URL_RE = re.compile(r"https?://\S+|(?:www\.)?\S+\.(?:com|io|dev|org|net)/\S*", re.IGNORECASE)
+
+_EVIDENCE_HEADER_RE = re.compile(
+    r"^\s*(?:projects?|personal projects?|academic projects?|key projects?|"
+    r"work experience|professional experience|experience|employment|"
+    r"internships?|internship experience|training & internship|"
+    r"achievements?|publications?|hackathons?|"
+    r"திட்டங்கள்|பணி அனுபவம்|அனுபவம்|பயிற்சி|"
+    r"प्रोजेक्ट्स?|परियोजनाएं|कार्य अनुभव|अनुभव|इंटर्नशिप)\s*[:\-]?\s*$",
+    re.IGNORECASE,
+)
+
+_NON_EVIDENCE_HEADER_RE = re.compile(
+    r"^\s*(?:contact|contact info|summary|profile|objective|career objective|"
+    r"professional summary|about me|skills|technical skills|core skills|key skills|"
+    r"education|academic background|certifications?|certificates?|"
+    r"certificates? and languages|languages?|awards?|honors?|volunteering|"
+    r"hobbies|interests|references|declaration|"
+    r"தொடர்பு|சுருக்கம்|திறன்கள்|கல்வி|சான்றிதழ்கள்|மொழிகள்|"
+    r"संपर्क|सारांश|कौशल|शिक्षा|सर्टिफिकेट|प्रमाणपत्र|भाषाएँ)\s*[:\-]?\s*$",
+    re.IGNORECASE,
+)
+
+_EXP_HEADER_RE = re.compile(
+    r"\b(?:work experience|professional experience|experience|employment|internship|internships|"
+    r"intern|software engineer|developer|analyst|assistant)\b|"
+    r"(?:பணி அனுபவம்|அனுபவம்|பயிற்சி|कार्य अनुभव|अनुभव|इंटर्नशिप)",
+    re.IGNORECASE,
+)
+
+_SKILL_ALIASES: dict[str, tuple[str, ...]] = {
+    "sql": ("sql", "sqlite", "postgresql", "postgres", "mysql", "mssql", "mariadb", "sql server", "oracle db", "pl/sql"),
+    "rest api": ("rest api", "rest apis", "restful api", "restful apis", "restful", "rest endpoint", "rest service"),
+    "rest apis": ("rest api", "rest apis", "restful api", "restful apis", "restful", "rest endpoint", "rest service"),
+    "javascript": ("javascript", "js", "es6"),
+    "js": ("javascript", "js"),
+    "typescript": ("typescript", "ts"),
+    "ts": ("typescript", "ts"),
+    "node": ("node.js", "nodejs", "node js"),
+    "node.js": ("node.js", "nodejs", "node js"),
+    "react": ("react", "react.js", "reactjs"),
+    "react.js": ("react", "react.js", "reactjs"),
+    "aws": ("aws", "amazon web services"),
+    "gcp": ("gcp", "google cloud", "google cloud platform"),
+    "k8s": ("kubernetes", "k8s"),
+    "kubernetes": ("kubernetes", "k8s"),
+    "ml": ("machine learning", "ml"),
+    "machine learning": ("machine learning", "ml"),
+    "ci/cd": ("ci/cd", "cicd", "github actions", "jenkins", "gitlab ci"),
+    "testing": ("pytest", "unittest", "unit test", "unit tests", "unit testing", "automated testing", "jest", "junit"),
+    "unit testing": ("pytest", "unittest", "unit test", "unit tests", "unit testing", "tdd"),
+}
+
+
+def _parse_must_have_list(raw: str) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    parts = [p.strip() for chunk in raw.replace("\n", ",").split(",") for p in [chunk]]
+    return _dedupe_preserve_order(parts)
+
+
+def _strip_urls(text: str) -> str:
+    return _URL_RE.sub(" ", text)
+
+
+def _extract_evidence_sections_text(resume_text: str) -> tuple[str, bool]:
+    """Extract text inside Projects and Work Experience/Internships sections."""
+    evidence_lines: list[str] = []
+    in_evidence = False
+    found_any_header = False
+
+    for line in resume_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _EVIDENCE_HEADER_RE.match(stripped):
+            in_evidence = True
+            found_any_header = True
+            continue
+        if _NON_EVIDENCE_HEADER_RE.match(stripped):
+            in_evidence = False
+            found_any_header = True
+            continue
+        if in_evidence:
+            evidence_lines.append(stripped)
+
+    if found_any_header:
+        return _strip_urls("\n".join(evidence_lines)), True
+
+    # Fallback when no clear headers exist: skip comma-heavy single skill list lines.
+    fallback_lines = [
+        ln.strip() for ln in resume_text.splitlines()
+        if ln.strip() and ln.count(",") < 3
+    ]
+    return _strip_urls("\n".join(fallback_lines)), False
+
+
+def _has_experience_evidence(resume_text: str) -> bool:
+    """Detect whether the resume actually describes work experience or an internship."""
+    for line in resume_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        # Ignore Objective/Summary lines like "Looking for an intern role" or "Fresher looking for..."
+        if re.search(r"\b(?:looking for|seeking|objective|career objective|fresher looking)\b", s, re.IGNORECASE):
+            continue
+        if _EVIDENCE_HEADER_RE.match(s) and re.search(r"experience|employment|intern|அனுபவம்|பயிற்சி|अनुभव|इंटर्नशिप", s, re.IGNORECASE):
+            return True
+    # Also check inline phrases like "3 months intern" or "worked at"
+    if re.search(r"\b(?:intern\b.{0,25}\d+\s*(?:month|mo|week|yr|year)|worked\s+(?:as|at)|years?\s+of\s+experience|\d+\s+months?\s+experience)\b", resume_text, re.IGNORECASE):
+        return True
+    return False
+
+
+def _skill_pattern(term: str) -> re.Pattern[str]:
+    clean = term.strip()
+    escaped = re.escape(clean)
+    # Match whole tokens cleanly (also handling symbols like C++, C#, Node.js).
+    prefix = r"(?<![A-Za-z0-9])"
+    suffix = r"(?![A-Za-z0-9])"
+    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+def _matches_skill(skill: str, haystack: str) -> bool:
+    if not haystack:
+        return False
+    key = skill.strip().lower()
+    candidates = list(_SKILL_ALIASES.get(key, ()))
+    if key not in [c.lower() for c in candidates]:
+        candidates.insert(0, skill.strip())
+    return any(_skill_pattern(cand).search(haystack) for cand in candidates)
+
+
+def _audit_must_have_skills(resume_text: str, must_have_skills: str) -> Optional[dict]:
+    """Deterministically verify must-have skills with full/half/zero credit rules."""
+    skills = _parse_must_have_list(must_have_skills)
+    if not skills:
+        return None
+
+    full_clean = _strip_urls(resume_text)
+    evidence_text, _ = _extract_evidence_sections_text(resume_text)
+
+    evidenced: list[str] = []
+    listed_only: list[str] = []
+    missing: list[str] = []
+
+    for skill in skills:
+        if _matches_skill(skill, evidence_text):
+            evidenced.append(skill)
+        elif _matches_skill(skill, full_clean):
+            listed_only.append(skill)
+        else:
+            missing.append(skill)
+
+    total_n = len(skills)
+    credit_points = len(evidenced) * 1.0 + len(listed_only) * 0.5
+    credit_ratio = credit_points / total_n
+    skills_cap = round(SCORE_LIMITS["skills_and_keyword_match"] * credit_ratio)
+    most_missing = len(missing) > (total_n / 2.0)
+
+    return {
+        "required": skills,
+        "evidenced": evidenced,
+        "listed_only": listed_only,
+        "missing": missing,
+        "credit_ratio": round(credit_ratio, 3),
+        "skills_cap": skills_cap,
+        "most_missing": most_missing,
+    }
+
+
+def _apply_strict_rules(
+    result: dict,
+    resume_text: str,
+    must_have_skills: str,
+) -> dict:
+    """Enforce deterministic skill penalties, half-credit, 0-experience check, and 40-pt cap."""
+    # 1. No pity points for missing Experience/Internship section.
+    has_exp = _has_experience_evidence(resume_text)
+    sec_present_lower = {s.lower() for s in result.get("sections_present", [])}
+    model_claims_exp = any("experience" in s or "internship" in s for s in sec_present_lower)
+    if not has_exp and not model_claims_exp:
+        exp_info = result["scores"]["experience_or_internships"]
+        if exp_info["score"] > 0:
+            exp_info["score"] = 0
+            exp_info["reason"] = f"{exp_info['reason']} [Strict rule: 0/15 when no work/internship experience is present.]".strip()
+
+    # 2. Deterministic must-have skill evidence audit.
+    audit = _audit_must_have_skills(resume_text, must_have_skills)
+    result["must_have_audit"] = audit
+    result["total_cap_applied"] = False
+    result["raw_total_before_cap"] = None
+
+    if audit is not None:
+        skills_info = result["scores"]["skills_and_keyword_match"]
+        cap = audit["skills_cap"]
+        raw_skills = skills_info["score"]
+        if raw_skills > cap:
+            skills_info["score"] = cap
+
+        note_parts = [
+            f"Evidenced ({len(audit['evidenced'])}): {', '.join(audit['evidenced']) or 'none'}",
+            f"Listed only / half credit ({len(audit['listed_only'])}): {', '.join(audit['listed_only']) or 'none'}",
+            f"Missing ({len(audit['missing'])}): {', '.join(audit['missing']) or 'none'}",
+            f"Code cap: {cap}/35",
+        ]
+        skills_info["reason"] = f"{skills_info['reason']} [Strict audit — {' · '.join(note_parts)}]".strip()
+
+        # Sync matched/missing keywords so missing must-have skills never appear as matched.
+        missing_lower = {m.lower() for m in audit["missing"]}
+        result["matched_keywords"] = [
+            kw for kw in result["matched_keywords"]
+            if kw.lower() not in missing_lower
+        ]
+        result["missing_keywords"] = _dedupe_preserve_order(
+            list(audit["missing"]) + list(result["missing_keywords"])
+        )
+
+    # Recompute exact total from clamped category scores.
+    exact_total = sum(int(result["scores"][k]["score"]) for k in SCORE_LIMITS)
+    result["total_score"] = exact_total
+
+    # 3. If most must-have skills are missing, cap total score at 40.
+    if audit is not None and audit["most_missing"] and exact_total > 40:
+        result["raw_total_before_cap"] = exact_total
+        result["total_score"] = 40
+        result["total_cap_applied"] = True
+        result["overall_summary"] = (
+            f"{result['overall_summary']} "
+            f"[Total capped at 40/100 because most must-have skills are missing "
+            f"({len(audit['missing'])}/{len(audit['required'])} missing).]"
+        ).strip()
+    elif audit is not None and audit["most_missing"]:
+        result["total_cap_applied"] = False
+
     return result
 
 
@@ -507,18 +768,23 @@ def evaluate_resume(
     schema = ResumeEvaluation.model_json_schema()
 
     last_error_text = ""
+    use_temperature = True
     for attempt in range(max_retries + 1):
         try:
+            gen_config: dict[str, object] = {
+                "thinking_level": "low",
+                "seed": 42,
+            }
+            if use_temperature:
+                gen_config["temperature"] = 0.0
+
             interaction = client.interactions.create(
                 model=model,
                 system_instruction=SYSTEM_INSTRUCTION,
                 input=prompt,
                 store=False,
                 timeout=REQUEST_TIMEOUT_SECONDS,
-                generation_config={
-                    "thinking_level": "low",
-                    "seed": 42,
-                },
+                generation_config=gen_config,
                 response_format={
                     "type": "text",
                     "mime_type": "application/json",
@@ -530,10 +796,18 @@ def evaluate_resume(
                 raise ValueError("Gemini returned an empty response.")
 
             parsed = ResumeEvaluation.model_validate_json(output_text)
-            return _normalize_evaluation(parsed)
+            normalized = _normalize_evaluation(parsed)
+            normalized = _apply_strict_rules(normalized, resume_text, must_have_skills)
+            normalized["temperature_used"] = 0.0 if use_temperature else None
+            return normalized
 
         except Exception as exc:
             last_error_text = _sanitize_error_message(exc, api_key_for_redaction)
+
+            # Fallback gracefully if a custom model rejects temperature.
+            if use_temperature and "temperature" in last_error_text.lower() and _extract_status_code(exc) == 400:
+                use_temperature = False
+                continue
 
             if _is_non_retryable_error(exc):
                 raise RuntimeError(f"Gemini API error: {last_error_text}") from exc
